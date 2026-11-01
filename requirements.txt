@@ -1,0 +1,9 @@
+numpy>=2.0
+scipy>=1.13
+scikit-learn>=1.5
+dysts==0.96
+nolds>=0.6
+scikit-dimension>=0.3
+aeon>=1.0
+jax>=0.4
+optax>=0.2

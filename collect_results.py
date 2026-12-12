@@ -1,11 +1,11 @@
 """Collect every prediction file into results/experiment_data.json and summary_tables.txt."""
 import numpy as np, json, os
 from protocol import ROOT, load_library, targets, stratified_system_folds, metrics, system_mae, paired_system_test
-from kappa_model import violations
+from kappa_model import violations, project, in_piece, P_MAX
 
 RES = os.path.join(ROOT, 'results')
 LIB = load_library()
-SETS = ['main', 'length', 'noise30', 'rate', 'mg']
+SETS = ['main', 'length', 'noise30', 'rate', 'mg', 'color']
 TN = ['d2', 'dky', 'loglam', 'logh']
 
 
@@ -13,7 +13,7 @@ def load_sets():
     D = {}
     for s in SETS:
         Z = np.load(os.path.join(ROOT, 'data', f'windows_{s}.npz'), allow_pickle=True)
-        D[s] = {k: Z[k] for k in ('name', 'noise', 'N', 'ppp', 'traj', 'obs', 'secs')}
+        D[s] = {k: Z[k] for k in ('name', 'noise', 'N', 'ppp', 'traj', 'obs', 'secs', 'kind')}
         D[s]['Y'] = targets(D[s]['name'], D[s]['ppp'], LIB)
     return D
 
@@ -93,14 +93,15 @@ def main():
             P[MLN[m]] = ML[m][s][:, k]
         n = len(D[s]['name'])
         if k == 0:
-            for m in ('GP-tuned', 'Takens-tuned', 'Diks-tuned', 'GP-plateau', 'Diks'):
+            for m in ('GP-tuned', 'Takens-tuned', 'Diks-tuned', 'GP-plateau', 'Diks', 'GP-tuned+recal', 'Takens-tuned+recal'):
                 P[m] = cls[s][m]
         elif k == 1:
             P['GP-tuned (to D_KY)'] = cls[s]['GP-tuned(DKY)']; P['Takens-tuned (to D_KY)'] = cls[s]['Takens-tuned(DKY)']
+            P['GP-tuned+recal (to D_KY)'] = cls[s]['GP-tuned+recal(DKY)']; P['Takens-tuned+recal (to D_KY)'] = cls[s]['Takens-tuned+recal(DKY)']
         elif k == 2:
-            P['Rosenstein-tuned'] = cls[s]['Rosenstein-tuned']
+            P['Rosenstein-tuned'] = cls[s]['Rosenstein-tuned']; P['Kantz-tuned'] = cls[s]['Kantz-tuned']
         elif k == 3:
-            P['Rosenstein-tuned (to h)'] = cls[s]['Rosenstein-tuned(h)']
+            P['Rosenstein-tuned (to h)'] = cls[s]['Rosenstein-tuned(h)']; P['Kantz-tuned (to h)'] = cls[s]['Kantz-tuned(h)']
         if H is not None and s in ('main', 'mg'):
             idx = H['idx_main'] if s == 'main' else H['idx_mg']
             hk = {0: ['GP (nolds)', 'TwoNN', 'MLE (Levina-Bickel)', 'CorrInt'], 1: ['Eckmann-KY', 'GP (nolds,DKY)'],
@@ -145,7 +146,7 @@ def main():
         Rw, Pj, W = K[r]['raw_main'], K[r]['proj_main'], K[r]['W_main']
         dist2 = (W * (Rw - Pj) ** 2).sum(1)
         e_raw = (W * (Rw - Y) ** 2).sum(1); e_proj = (W * (Pj - Y) ** 2).sum(1)
-        inC = np.isfinite(Y).all(1) & (Y[:, 1] >= 2) & (Y[:, 0] <= Y[:, 1]) & (Y[:, 3] >= Y[:, 2] - 1e-12)
+        inC = np.isfinite(Y).all(1) & np.any([in_piece(Y, p) for p in range(1, P_MAX + 1)], 0)
         cons[str(r)] = dict(viol_raw=violations(Rw), viol_proj=violations(Pj), frac_projected=float(np.mean(dist2 > 1e-12)),
                             pythag_holds=float(np.mean((e_proj <= e_raw - dist2 + 1e-9)[inC])), truth_in_C=float(inC.mean()),
                             mae_raw=np.nanmean(np.abs(Rw - Y), 0).tolist(), mae_proj=np.nanmean(np.abs(Pj - Y), 0).tolist(),
@@ -154,11 +155,12 @@ def main():
     E['consistency'] = cons
     R0 = K[0]
     from kappa_model import project
-    _, low = project(R0['raw_main'], R0['W_main'], return_piece=True)
+    _, piece = project(R0['raw_main'], R0['W_main'], return_piece=True)
     fin = np.isfinite(Y).all(1)
-    tl = fin & (Y[:, 1] <= 3) & (Y[:, 0] <= Y[:, 1]) & (np.abs(Y[:, 3] - Y[:, 2]) < 1e-9)
-    th = fin & (Y[:, 1] >= 3) & (Y[:, 0] <= Y[:, 1]) & (Y[:, 3] >= Y[:, 2] - 1e-12)
-    cat = np.where(~(tl | th), 2, np.where((low & tl) | (~low & th), 0, 1))          # 0 same piece, 1 other piece, 2 truth outside C
+    Yf = np.where(np.isfinite(Y), Y, 0.0)
+    inC_any = fin & np.any([in_piece(Yf, p) for p in range(1, P_MAX + 1)], 0)
+    in_sel = fin & np.array([in_piece(Yf[i:i + 1], int(piece[i]))[0] for i in range(len(Y))])
+    cat = np.where(~inC_any, 2, np.where(in_sel, 0, 1))          # 0 selected piece, 1 other piece, 2 truth outside C
     Rw, Pj, W0 = R0['raw_main'], R0['proj_main'], R0['W_main']
     d2 = (W0 * (Rw - Pj) ** 2).sum(1); er = (W0 * (Rw - Y) ** 2).sum(1) - (W0 * (Pj - Y) ** 2).sum(1); mv = fin & (d2 > 1e-12)
     E['pythagoras'] = {str(c): dict(n=int((mv & (cat == c)).sum()), bound=float(np.mean(er[mv & (cat == c)] >= d2[mv & (cat == c)] - 1e-9)),
@@ -207,12 +209,15 @@ def main():
     fn = os.path.join(RES, 'pred_kappa_phys_r0.npz')
     if os.path.exists(fn):
         KP = np.load(fn)
+        fr = os.path.join(RES, 'pred_kappa_ref_r0.npz')       # reference model trained like the variant, if present
+        KB = np.load(fr) if os.path.exists(fr) else K[0]
+        E['kappa_ref_main'] = {t: float(np.nanmean(np.abs(KB['proj_main'][:, k] - Y[:, k]))) for k, t in enumerate(TN)}
         E['phys'] = {}
         for s_ in SETS:
             E['phys'][s_] = {}
             for k, t in enumerate(TN):
                 y = D[s_]['Y'][:, k]
-                a_, b_ = K[0][f'proj_{s_}'][:, k], KP[f'proj_{s_}'][:, k]
+                a_, b_ = KB[f'proj_{s_}'][:, k], KP[f'proj_{s_}'][:, k]
                 ok = np.isfinite(y) & np.isfinite(a_) & np.isfinite(b_)
                 if ok.any():
                     E['phys'][s_][t] = dict(kappa=float(np.mean(np.abs(a_[ok] - y[ok]))), phys=float(np.mean(np.abs(b_[ok] - y[ok]))),
@@ -247,10 +252,12 @@ def main():
     if os.path.exists(fn):
         A = np.load(fn)
         ab = {v: {t: float(np.nanmean(np.abs(A[v][:, k] - Y[:, k]))) for k, t in enumerate(TN)} for v in A.files}
-        ab['KAPPA (all evidence, GBM, raw heads)'] = {t: float(np.nanmean(np.abs(R0['raw_main'][:, k] - Y[:, k]))) for k, t in enumerate(TN)}
-        ab['KAPPA (all evidence, GBM, projected)'] = {t: float(np.nanmean(np.abs(R0['proj_main'][:, k] - Y[:, k]))) for k, t in enumerate(TN)}
+        fr = os.path.join(RES, 'pred_kappa_ref_r0.npz')       # baseline trained like the ablation variants, if present
+        RB = np.load(fr) if os.path.exists(fr) else R0
+        ab['KAPPA (all evidence, GBM, raw heads)'] = {t: float(np.nanmean(np.abs(RB['raw_main'][:, k] - Y[:, k]))) for k, t in enumerate(TN)}
+        ab['KAPPA (all evidence, GBM, projected)'] = {t: float(np.nanmean(np.abs(RB['proj_main'][:, k] - Y[:, k]))) for k, t in enumerate(TN)}
         # consistency-layer variants
-        Rw, W = R0['raw_main'], R0['W_main']
+        Rw, W = RB['raw_main'], RB['W_main']
         clip = Rw.copy(); clip[:, 1] = np.maximum(clip[:, 1], 2.0); clip[:, 0] = np.minimum(clip[:, 0], clip[:, 1]); clip[:, 3] = np.maximum(clip[:, 3], clip[:, 2])
         from kappa_model import project
         unw = project(Rw, np.ones_like(W))
@@ -267,7 +274,9 @@ def main():
     fn = os.path.join(RES, 'heavy_times.json')
     if os.path.exists(fn):
         E['heavy_times'] = json.load(open(fn))
-    json.dump(E, open(os.path.join(RES, 'experiment_data.json'), 'w'))
+    import collect_extended
+    collect_extended.add(E, D, K, cls, ML, H, cat, piece)
+    json.dump(E, open(os.path.join(RES, 'experiment_data.json'), 'w'), default=float)
     write_tables(E)
 
 

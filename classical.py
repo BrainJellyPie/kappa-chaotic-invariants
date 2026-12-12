@@ -98,6 +98,17 @@ def rosenstein_grid(div):
     return np.stack(cols, 1), meta
 
 
+def kantz_grid(S):
+    """S: (n, 3, 3, K+1) Kantz curves for m in {3, 5, 7} and three radii. Columns: slope over [a, b]."""
+    cols, meta = [], []
+    for mi in range(S.shape[1]):
+        for ei in range(S.shape[2]):
+            for a in (0, 1, 2, 3, 5, 8):
+                for b in range(a + 3, K_DIV + 1, 2):
+                    cols.append((S[:, mi, ei, b] - S[:, mi, ei, a]) / (b - a)); meta.append((mi, ei, a, b))
+    return np.stack(cols, 1), meta
+
+
 def tune_select(cand, y, train, cells, transform=None):
     """Pick, for each cell (noise, length), the candidate column with the lowest training MAE.
     cand: (n, c) candidate estimates; y: (n,) targets; train: bool mask; cells: (n,) cell ids."""

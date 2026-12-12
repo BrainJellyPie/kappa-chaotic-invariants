@@ -14,7 +14,7 @@ from sklearn.linear_model import RidgeCV
 from protocol import load_library, targets, stratified_system_folds, ROOT
 
 LIB = load_library()
-SETS = ['main', 'length', 'noise30', 'rate', 'mg']
+SETS = ['main', 'length', 'noise30', 'rate', 'mg', 'color']
 
 
 def load(setname):

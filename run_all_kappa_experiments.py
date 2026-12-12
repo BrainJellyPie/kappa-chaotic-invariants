@@ -21,7 +21,7 @@ COLS, GROUPS = compact_columns()
 
 RES = os.path.join(ROOT, 'results')
 LIB = load_library()
-SETS = ['main', 'length', 'noise30', 'rate', 'mg']
+SETS = ['main', 'length', 'noise30', 'rate', 'mg', 'color']
 NOISES = (0.0, 0.05, 0.10, 0.20)
 
 
@@ -102,15 +102,18 @@ def classical_candidates(D):
         dk, sig = CL.diks_fit(d['gk_logT'].astype(np.float64), d['npairs'].astype(np.float64))
         pl = CL.gp_plateau(d['slope'].astype(np.float64), d['logC'].astype(np.float64), d['npairs'].astype(np.float64))
         ro, ro_meta = CL.rosenstein_grid(d['div'].astype(np.float64))
-        C[s] = dict(gp=gp, takens=tk, diks=dk, diks_sigma=sig, plateau=pl, ros=ro)
+        kz, kz_meta = CL.kantz_grid(np.load(os.path.join(ROOT, 'data', f'kantz_{s}.npz'))['S'].astype(np.float64))
+        C[s] = dict(gp=gp, takens=tk, diks=dk, diks_sigma=sig, plateau=pl, ros=ro, kantz=kz)
         print('candidates', s, gp.shape, tk.shape, round(float(np.nanmean(dk)), 3), flush=True)
-    return C, dict(gp=gp_meta, takens=tk_meta, ros=ro_meta)
+    return C, dict(gp=gp_meta, takens=tk_meta, ros=ro_meta, kantz=kz_meta)
 
 
-def tuned(Cmain, Ymain, train, cells_main, Cev, cells_ev, transform=None):
-    """Select a candidate column per (noise, length) cell on training rows; apply to eval rows."""
+def tuned(Cmain, Ymain, train, cells_main, Cev, cells_ev, transform=None, recal=False):
+    """Select a candidate column per (noise, length) cell on training rows; apply to eval rows.
+    recal=True additionally maps the selected estimate through a linear correction a + b * estimate fitted on
+    the training rows of the cell (a finite-sample bias correction calibrated on the training systems)."""
     y = Ymain
-    pred = np.full(len(cells_ev), np.nan); chosen = {}
+    pred = np.full(len(cells_ev), np.nan); chosen = {}; coef = {}
     for c in np.unique(cells_main):
         m = train & (cells_main == c)
         cand = Cmain[m]
@@ -118,11 +121,17 @@ def tuned(Cmain, Ymain, train, cells_main, Cev, cells_ev, transform=None):
             cand = transform(cand)
         err = np.abs(cand - y[m][:, None]); err = np.where(np.isfinite(err), err, 10.0)
         chosen[c] = int(np.argmin(err.mean(0)))
+        if recal:
+            v, t = cand[:, chosen[c]], y[m]
+            ok = np.isfinite(v) & np.isfinite(t)
+            A = np.stack([np.ones(ok.sum()), v[ok]], 1)
+            coef[c] = np.linalg.lstsq(A, t[ok], rcond=None)[0]
     for c in np.unique(cells_ev):
         k = chosen[c]
         m = cells_ev == c
         v = Cev[m, k]
-        pred[m] = transform(v) if transform is not None else v
+        v = transform(v) if transform is not None else v
+        pred[m] = coef[c][0] + coef[c][1] * v if recal else v
     return pred, chosen
 
 
@@ -133,13 +142,17 @@ def part_classical(D, fold_fn=stratified_system_folds, tag='', seed=0):
     cm = cell_of(D['main']['noise'], D['main']['N'])
     Ym = D['main']['Y']
     loglam = lambda v: np.log(np.clip(v, 1e-4, None))
-    methods = {  # name: (candidate key, target column, transform)
+    methods = {  # name: (candidate key, target column, transform[, recalibration])
         'GP-tuned': ('gp', 0, None), 'Takens-tuned': ('takens', 0, None), 'Diks-tuned': ('diks', 0, None),
         'GP-tuned(DKY)': ('gp', 1, None), 'Takens-tuned(DKY)': ('takens', 1, None),
-        'Rosenstein-tuned': ('ros', 2, loglam), 'Rosenstein-tuned(h)': ('ros', 3, loglam)}
+        'Rosenstein-tuned': ('ros', 2, loglam), 'Rosenstein-tuned(h)': ('ros', 3, loglam),
+        'Kantz-tuned': ('kantz', 2, loglam), 'Kantz-tuned(h)': ('kantz', 3, loglam),
+        'GP-tuned+recal': ('gp', 0, None, True), 'Takens-tuned+recal': ('takens', 0, None, True),
+        'GP-tuned+recal(DKY)': ('gp', 1, None, True), 'Takens-tuned+recal(DKY)': ('takens', 1, None, True)}
     out = {s: {} for s in SETS}
     chosen_log = {}
-    for name, (key, col, tf) in methods.items():
+    for name, spec in methods.items():
+        key, col, tf = spec[:3]; rc = len(spec) > 3
         for s in SETS:
             out[s][name] = np.full(len(D[s]['name']), np.nan)
         for f in list(range(5)) + ['all']:
@@ -147,7 +160,7 @@ def part_classical(D, fold_fn=stratified_system_folds, tag='', seed=0):
             ev = eval_index(D, fold, f)
             for s in ev:
                 ce = cell_of(D[s]['noise'][ev[s]], D[s]['N'][ev[s]])
-                p, ch = tuned(C['main'][key], Ym[:, col], tr, cm, C[s][key][ev[s]], ce, tf)
+                p, ch = tuned(C['main'][key], Ym[:, col], tr, cm, C[s][key][ev[s]], ce, tf, recal=rc)
                 out[s][name][ev[s]] = p
             if f == 0:
                 chosen_log[name] = {c: str(meta[key][k]) if key in meta else int(k) for c, k in ch.items()}
@@ -402,5 +415,7 @@ if __name__ == '__main__':
         elif part == 'noiseaug':
             part_noiseaug(D)
         elif part == 'phys':
+            if os.environ.get('KAPPA_SEEDS', '3') != '3':      # reference model trained with the same number of tree models
+                part_kappa(D, repeats=(0,), tag='_ref')
             part_kappa(D, repeats=(0,), tag='_phys', cols=phys_columns())
         print('PART', part, 'done', round(time.time() - t0), flush=True)

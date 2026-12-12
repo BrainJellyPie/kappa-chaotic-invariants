@@ -23,6 +23,7 @@ R_LOG = EDGES[R_IDX]
 TK_R0 = EDGES[np.arange(24, 71, 4)]                   # 12 Takens cut-offs 10^-1.8 .. 10^0.5
 GK_H = 10 ** np.linspace(-1.8, 0.3, 16)               # Gaussian-kernel bandwidths
 MAX_ROWS = 2000
+THEILER = lambda tau: max(2 * tau, 10)               # Theiler window in samples (rule used throughout the paper)
 
 
 def acf(s, maxlag):
@@ -38,6 +39,9 @@ def choose_tau(s):
     return int(np.clip(below[0] if len(below) else 10, 1, max(1, len(s) // 40)))
 
 
+TAU_RULE = lambda s: choose_tau(s)                   # delay rule (first lag with autocorrelation below 1/e)
+
+
 def perm_entropy(s, order, delay):
     L = len(s) - (order - 1) * delay
     V = np.stack([s[k * delay:k * delay + L] for k in range(order)], 1)
@@ -51,7 +55,7 @@ def perm_entropy(s, order, delay):
 def distance_stats(s, tau, rng):
     """Histograms of log10 embedding distances for every m, plus divergence curves."""
     N = len(s)
-    W = max(2 * tau, 10)
+    W = THEILER(tau)
     Lmax = N - (max(M_LIST) - 1) * tau
     rows = np.arange(N - tau)                                        # rows usable for m >= 2
     if len(rows) > MAX_ROWS:
@@ -130,7 +134,7 @@ def evidence(x, seed=0):
     s = np.asarray(x, float)
     s = (s - s.mean()) / (s.std() + 1e-12)
     rng = np.random.default_rng(seed)
-    tau = choose_tau(s)
+    tau = TAU_RULE(s)
     hist, npairs, div = distance_stats(s, tau, rng)
     logC, slope, tk, glt, gsl = [], [], [], [], []
     for m in M_LIST:

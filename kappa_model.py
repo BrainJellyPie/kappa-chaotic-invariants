@@ -1,14 +1,15 @@
-"""KAPPA - Kaplan-Yorke- and Pesin-consistent amortized estimation from physics evidence.
+"""KAPPA - Kaplan-Yorke and Pesin projected amortized estimation from dynamical indicators.
 
   theta = (D2, D_KY, log lambda1, log h)   [lambda1, h per sample]
-  step 1: amortized regressors g_k(E(x)) on the physics evidence E(x) (ensembles of three gradient-boosted
+  step 1: amortized regressors g_k(E(x)) on the dynamical indicators E(x) (ensembles of three gradient-boosted
            tree models with random feature subsampling, absolute-error loss),
-  step 2: weighted projection onto the admissible set C = C_low U C_high (see project()),
+  step 2: weighted projection onto the admissible set C = union of the pieces C_p (see project()),
            with weights = inverse squared out-of-fold residual scale of each head (estimated on
            training systems only, per noise level).
 For theta* in the selected convex piece K,
   ||P(theta_hat) - theta*||_W^2 <= ||theta_hat - theta*||_W^2 - ||theta_hat - P(theta_hat)||_W^2.
 """
+import os
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.model_selection import GroupKFold
@@ -37,44 +38,68 @@ def _proj_dims(a, b, wa, wb, lo, hi):
     return sol, best
 
 
-def project(P, W, union=True, return_piece=False):
+P_MAX = 7                                     # pieces p = 1..P_MAX cover D_KY up to the library bound of 8
+
+
+def _proj_strip(l, h, wl, wh, width):
+    """Weighted projection of (log lam1, log h) = (l, h) onto {0 <= h - l <= width}; returns (l', h', cost)."""
+    d = h - l
+    c = np.clip(d, 0.0, width)                 # target value of h - l
+    s = (d - c) / (wl + wh)
+    lp = l + s * wh; hp = h - s * wl
+    return lp, hp, (d - c) ** 2 * wl * wh / (wl + wh)
+
+
+def project(P, W, mode='full', return_piece=False):
     """Weighted projection of raw predictions P = (D2, D_KY, log lam1, log h) onto the admissible set.
 
-    convex part   C0 = {D_KY >= 2, D2 <= D_KY, log h >= log lam1}
-    Kaplan-Yorke-Pesin refinement (flows): a second positive exponent forces D_KY >= 3, hence
-        C = C_low U C_high,  C_low = {2 <= D_KY <= 3, D2 <= D_KY, log h = log lam1},
-                             C_high = {D_KY >= 3, D2 <= D_KY, log h >= log lam1}.
-    The projection onto the union is the nearer of the two convex projections."""
+    For a flow with p positive exponents, Pesin's identity gives lambda1 <= h <= p lambda1 and the flow
+    exponent gives D_KY >= p + 1 (Proposition 1). With p as the piece index,
+        C = U_{p=1..P_MAX} C_p,   C_p = {D_KY >= p + 1, D2 <= D_KY, 0 <= log h - log lam1 <= log p},
+    each piece a closed convex polyhedron and a product of a planar region in (D2, D_KY) and a strip in
+    (log lam1, log h). The projection onto C is the nearest of the piecewise projections.
+    mode = 'full'   : generalized set above (default)
+           'two'    : two pieces of the first submission, {2 <= D_KY <= 3, h = lam1} U {D_KY >= 3, h >= lam1}
+           'convex' : convex relations only, {D_KY >= 2, D2 <= D_KY, h >= lam1}"""
     a, b, l, h = P[:, 0], P[:, 1], P[:, 2], P[:, 3]
     wa, wb, wl, wh = W[:, 0], W[:, 1], W[:, 2], W[:, 3]
-    m = (wl * l + wh * h) / (wl + wh)
-    if not union:
+    if mode == 'convex':
         dims, _ = _proj_dims(a, b, wa, wb, 2.0, np.inf)
-        v = h < l
-        Q = P.copy(); Q[:, :2] = dims; Q[v, 2] = m[v]; Q[v, 3] = m[v]
-        return Q
-    # C_low: D_KY in [2, 3], log h = log lam1
-    dl, ol = _proj_dims(a, b, wa, wb, 2.0, 3.0)
-    ol = ol + wl * (m - l) ** 2 + wh * (m - h) ** 2
-    # C_high: D_KY >= 3, log h >= log lam1
-    dh, oh = _proj_dims(a, b, wa, wb, 3.0, np.inf)
-    v = h < l
-    lh = np.where(v, m, l); hh = np.where(v, m, h)
-    oh = oh + wl * (lh - l) ** 2 + wh * (hh - h) ** 2
-    low = ol <= oh
-    Q = np.empty_like(P)
-    Q[:, :2] = np.where(low[:, None], dl, dh)
-    Q[:, 2] = np.where(low, m, lh); Q[:, 3] = np.where(low, m, hh)
-    return (Q, low) if return_piece else Q
+        lp, hp, _ = _proj_strip(l, h, wl, wh, np.inf)
+        Q = P.copy(); Q[:, :2] = dims; Q[:, 2] = lp; Q[:, 3] = hp
+        return (Q, np.ones(len(P), int)) if return_piece else Q
+    if mode == 'two':
+        pieces = [(2.0, 3.0, 0.0), (3.0, np.inf, np.inf)]
+    else:
+        pieces = [(p + 1.0, np.inf, np.log(p)) for p in range(1, P_MAX + 1)]
+    best = np.full(len(P), np.inf); Q = np.empty_like(P); piece = np.zeros(len(P), int)
+    for k, (lo, hi, width) in enumerate(pieces, start=1):
+        dims, od = _proj_dims(a, b, wa, wb, lo, hi)
+        lp, hp, os_ = _proj_strip(l, h, wl, wh, width)
+        obj = od + os_
+        take = obj < best - 1e-15
+        best[take] = obj[take]; piece[take] = k
+        Q[take, :2] = dims[take]; Q[take, 2] = lp[take]; Q[take, 3] = hp[take]
+    return (Q, piece) if return_piece else Q
+
+
+def in_piece(Y, p, tol=1e-9):
+    """Membership of the rows of Y in the piece C_p of the generalized admissible set."""
+    d = Y[:, 3] - Y[:, 2]
+    return (Y[:, 1] >= p + 1 - tol) & (Y[:, 0] <= Y[:, 1] + tol) & (d >= -tol) & (d <= np.log(p) + tol)
 
 
 def violations(P, tol=1e-9):
+    """Share of rows violating each relation of Proposition 1, with tolerance tol on every inequality.
+    ky_pesin: log h - log lam1 > log(p_max) where p_max = floor(D_KY) - 1 is the largest number of positive
+    exponents compatible with D_KY (Proposition 1(iv)); for p_max = 1 this is h > lam1 with D_KY < 3."""
     dky_lt2 = P[:, 1] < 2.0 - tol
     d2_gt = P[:, 0] > P[:, 1] + tol
     h_lt = P[:, 3] < P[:, 2] - tol
-    pesin_ky = (P[:, 3] > P[:, 2] + tol) & (P[:, 1] < 3.0 - tol)     # two positive exponents but D_KY < 3
+    pmax = np.maximum(np.floor(P[:, 1] + tol) - 1, 1)
+    ky_pesin = (~dky_lt2) & (P[:, 3] - P[:, 2] > np.log(pmax) + tol)
     return dict(dky_lt2=float(np.mean(dky_lt2)), d2_gt_dky=float(np.mean(d2_gt)), h_lt_lam=float(np.mean(h_lt)),
-                pesin_ky=float(np.mean(pesin_ky)), any=float(np.mean(dky_lt2 | d2_gt | h_lt | pesin_ky)))
+                ky_pesin=float(np.mean(ky_pesin)), any=float(np.mean(dky_lt2 | d2_gt | h_lt | ky_pesin)))
 
 
 class SeedEnsemble:
@@ -86,7 +111,9 @@ class SeedEnsemble:
         return np.mean([m.predict(X) for m in self.models], 0)
 
 
-def fit_predict(Ftr, Ytr, Fte, seed=0, n_seeds=3, **kw):
+def fit_predict(Ftr, Ytr, Fte, seed=0, n_seeds=None, **kw):
+    if n_seeds is None:                                   # number of tree models averaged by each regression model
+        n_seeds = int(os.environ.get('KAPPA_SEEDS', 3))
     out = np.zeros((len(Fte), Ytr.shape[1]))
     models = []
     for k in range(Ytr.shape[1]):
